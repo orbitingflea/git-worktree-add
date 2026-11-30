@@ -7,7 +7,7 @@ from pathlib import Path
 
 from git_worktree_add import __version__
 from git_worktree_add.dedupe import DedupeStats, dedupe_worktree
-from git_worktree_add.git import list_worktrees, run_worktree_add
+from git_worktree_add.git import list_worktrees, resolve_worktree_root, run_worktree_add
 
 
 def _format_bytes(num_bytes: int) -> str:
@@ -67,14 +67,23 @@ def _run_dedupe_only(args: Sequence[str]) -> int:
         sys.stderr.write(f"git-worktree-add: directory not found: {target}\n")
         return 2
 
+    worktree_root = resolve_worktree_root(target)
+    if worktree_root is None:
+        sys.stderr.write(f"git-worktree-add: not a git worktree: {target}\n")
+        return 2
+
     sources = (
         explicit_sources
         if explicit_sources
-        else [wt.path for wt in list_worktrees(cwd=target) if not wt.is_bare]
+        else [
+            wt.path
+            for wt in list_worktrees(cwd=worktree_root, clean_env=True)
+            if not wt.is_bare
+        ]
     )
-    stats = dedupe_worktree(target, sources)
+    stats = dedupe_worktree(worktree_root, sources)
     if verbose:
-        _log_stats(target, stats)
+        _log_stats(worktree_root, stats)
     return 0
 
 

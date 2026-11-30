@@ -85,8 +85,36 @@ def test_dedupe_only_mode(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert "git-worktree-add:" in capsys.readouterr().err
 
 
+def test_dedupe_only_mode_resolves_subdirectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    wt = tmp_path / "wt-existing"
+    _init_repo(repo)
+    sub = repo / "sub"
+    sub.mkdir()
+    (sub / "nested.txt").write_bytes(b"n" * 4096)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "add subdir")
+    _git(repo, "worktree", "add", str(wt), "-b", "existing")
+
+    seen: list[tuple[Path, list[Path]]] = []
+    real_dedupe = dedupe.dedupe_worktree
+
+    def spy_dedupe(target: Path, sources: list[Path]) -> dedupe.DedupeStats:
+        seen.append((target, list(sources)))
+        return real_dedupe(target, sources)
+
+    monkeypatch.setattr(cli, "dedupe_worktree", spy_dedupe)
+    rc = cli.main(["--dedupe-only", str(wt / "sub")])
+    assert rc == 0
+    assert len(seen) == 1
+    assert seen[0][0] == wt.resolve()
+
+
 def test_dedupe_only_usage_errors(tmp_path: Path) -> None:
     assert cli.main(["--dedupe-only"]) == 2
     assert cli.main(["--dedupe-only", str(tmp_path / "missing")]) == 2
+    assert cli.main(["--dedupe-only", str(tmp_path)]) == 2
     assert cli.main(["--dedupe-only", str(tmp_path), "--source"]) == 2
     assert cli.main(["--dedupe-only", str(tmp_path), "--unknown"]) == 2

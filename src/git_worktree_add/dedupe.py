@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
 import stat
 import struct
@@ -18,13 +17,14 @@ from git_worktree_add.git import list_tracked_files
 FIDEDUPERANGE = 0xC0189436
 FILE_DEDUPE_RANGE_SAME = 0
 FILE_DEDUPE_RANGE_DIFFERS = 1
-_DEDUPE_STRUCT = struct.Struct("<QQHHIqQQiI")
+_DEDUPE_STRUCT = struct.Struct("=QQHHIqQQiI")
 _CHUNK_BYTES = 16 * 1024 * 1024
 _UNSUPPORTED_ERRNOS = frozenset(
     code
-    for name in ("EOPNOTSUPP", "ENOTSUP", "ENOTTY", "EXDEV", "EROFS", "ENOSYS")
+    for name in ("EOPNOTSUPP", "ENOTSUP", "ENOTTY", "ENOSYS")
     if (code := getattr(errno, name, None)) is not None
 )
+_EXDEV = getattr(errno, "EXDEV", None)
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -45,6 +45,8 @@ class DedupeStats:
 def _ioctl_dedupe(
     src_fd: int, dst_fd: int, offset: int, length: int
 ) -> tuple[int, int]:
+    import fcntl
+
     buf = bytearray(
         _DEDUPE_STRUCT.pack(offset, length, 1, 0, 0, dst_fd, offset, 0, 0, 0)
     )
@@ -66,7 +68,7 @@ def dedupe_file(src_path: Path, dst_path: Path) -> FileDedupeResult:
         return FileDedupeResult(status="skipped")
     if src_st.st_size == 0 or src_st.st_size != dst_st.st_size:
         return FileDedupeResult(status="skipped")
-    if src_st.st_dev != dst_st.st_dev or src_st.st_ino == dst_st.st_ino:
+    if src_st.st_dev == dst_st.st_dev and src_st.st_ino == dst_st.st_ino:
         return FileDedupeResult(status="skipped")
 
     try:
@@ -87,6 +89,8 @@ def dedupe_file(src_path: Path, dst_path: Path) -> FileDedupeResult:
                 try:
                     deduped, status = _ioctl_dedupe(src_fd, dst_fd, offset, chunk)
                 except OSError as exc:
+                    if exc.errno == _EXDEV:
+                        return FileDedupeResult(status="cross_device")
                     if exc.errno in _UNSUPPORTED_ERRNOS:
                         return FileDedupeResult(status="unsupported")
                     return FileDedupeResult(status="skipped")
@@ -95,6 +99,8 @@ def dedupe_file(src_path: Path, dst_path: Path) -> FileDedupeResult:
                         status="differs", bytes_deduped=total_deduped
                     )
                 if status < 0:
+                    if -status == _EXDEV:
+                        return FileDedupeResult(status="cross_device")
                     if -status in _UNSUPPORTED_ERRNOS:
                         return FileDedupeResult(status="unsupported")
                     return FileDedupeResult(
@@ -113,12 +119,8 @@ def dedupe_file(src_path: Path, dst_path: Path) -> FileDedupeResult:
         os.close(src_fd)
 
 
-def _same_device_sources(target: Path, sources: Sequence[Path]) -> list[Path]:
-    try:
-        target_real = Path(os.path.realpath(target))
-        target_dev = os.stat(target_real).st_dev
-    except OSError:
-        return []
+def _candidate_sources(target: Path, sources: Sequence[Path]) -> list[Path]:
+    target_real = Path(os.path.realpath(target))
     result: list[Path] = []
     seen: set[Path] = {target_real}
     for source in sources:
@@ -126,11 +128,7 @@ def _same_device_sources(target: Path, sources: Sequence[Path]) -> list[Path]:
         if source_real in seen:
             continue
         seen.add(source_real)
-        try:
-            source_st = os.stat(source_real)
-        except OSError:
-            continue
-        if stat.S_ISDIR(source_st.st_mode) and source_st.st_dev == target_dev:
+        if source_real.is_dir():
             result.append(source_real)
     return result
 
@@ -140,15 +138,14 @@ def dedupe_worktree(
     sources: Sequence[Path],
     *,
     workers: int | None = None,
-    max_sources: int = 2,
 ) -> DedupeStats:
     if sys.platform != "linux":
         return DedupeStats(
             files_checked=0, files_deduped=0, bytes_deduped=0, supported=False
         )
 
-    same_dev_sources = _same_device_sources(target, sources)[:max_sources]
-    if not same_dev_sources:
+    candidate_sources = _candidate_sources(target, sources)
+    if not candidate_sources:
         return DedupeStats(
             files_checked=0, files_deduped=0, bytes_deduped=0, supported=True
         )
@@ -159,20 +156,28 @@ def dedupe_worktree(
             files_checked=0, files_deduped=0, bytes_deduped=0, supported=True
         )
 
-    stop_unsupported = threading.Event()
+    stop_all = threading.Event()
+    source_failures: dict[Path, str] = {}
+    failures_lock = threading.Lock()
     target_root = Path(os.path.realpath(target))
 
     def process(rel_path: str) -> tuple[int, int, int]:
-        if stop_unsupported.is_set():
+        if stop_all.is_set():
             return (0, 0, 0)
         dst_path = target_root / rel_path
-        for source_root in same_dev_sources:
-            if stop_unsupported.is_set():
+        for source_root in candidate_sources:
+            if stop_all.is_set():
                 return (0, 0, 0)
+            with failures_lock:
+                if source_root in source_failures:
+                    continue
             outcome = dedupe_file(source_root / rel_path, dst_path)
-            if outcome.status == "unsupported":
-                stop_unsupported.set()
-                return (1, 0, 0)
+            if outcome.status in ("unsupported", "cross_device"):
+                with failures_lock:
+                    source_failures[source_root] = outcome.status
+                    if len(source_failures) == len(candidate_sources):
+                        stop_all.set()
+                continue
             if outcome.status == "deduped":
                 return (1, 1, outcome.bytes_deduped)
         return (1, 0, 0)
@@ -187,7 +192,7 @@ def dedupe_worktree(
             checked += c
             deduped_files += f
             deduped_bytes += b
-            if stop_unsupported.is_set():
+            if stop_all.is_set():
                 break
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -196,9 +201,12 @@ def dedupe_worktree(
                 deduped_files += f
                 deduped_bytes += b
 
+    all_unsupported = len(source_failures) == len(candidate_sources) and all(
+        reason == "unsupported" for reason in source_failures.values()
+    )
     return DedupeStats(
         files_checked=checked,
         files_deduped=deduped_files,
         bytes_deduped=deduped_bytes,
-        supported=not stop_unsupported.is_set(),
+        supported=not all_unsupported,
     )
