@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-worktree-add"
+version = "0.1.0"
+description = "Drop-in git worktree add wrapper with Linux kernel block deduplication."
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [{name = "Renfei Zhou"}]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/orbitingflea/git-worktree-add"
+Repository = "https://github.com/orbitingflea/git-worktree-add"
+
+[project.scripts]
+git-worktree-add = "git_worktree_add.cli:entrypoint"
+
+[project.optional-dependencies]
+dev = ["black", "pyrefly", "pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.pyrefly]
+project-includes = ["src", "tests"]
+search-path = ["src"]
